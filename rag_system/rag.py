@@ -9,13 +9,24 @@ Pipeline:
 """
 
 from typing import List, Dict, Tuple
+import json
 import os
+import re
 import anthropic
 from openai import OpenAI
 from google import genai
 from google.genai import types
-import chromadb
-from chromadb.utils import embedding_functions
+
+# Vector RAG (ChromaDB + PyTorch + SentenceTransformers) exceeds Render's 512 MB RAM limit.
+# Enable explicitly only on hosts with >= 2 GB RAM by setting ENABLE_VECTOR_RAG=true.
+ENABLE_VECTOR_RAG = os.getenv("ENABLE_VECTOR_RAG", "false").lower() == "true"
+
+if ENABLE_VECTOR_RAG:
+    import chromadb
+    from chromadb.utils import embedding_functions
+else:
+    chromadb = None
+    embedding_functions = None
 
 from config import (
     ANTHROPIC_API_KEY, GEMINI_API_KEY, GROQ_API_KEY,
@@ -43,13 +54,112 @@ def _get_collection(name: str):
     return _chroma_client.get_collection(name=name, embedding_function=_embed_fn)
 
 
+# ── Lightweight keyword retrieval (for low-RAM hosts like Render 512 MB) ───
+
+_emotion_chunks_cache: List[Dict] = []
+
+def _load_emotion_chunks() -> List[Dict]:
+    global _emotion_chunks_cache
+    if _emotion_chunks_cache:
+        return _emotion_chunks_cache
+    try:
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        path = os.path.join(root, "app", "data", "emotion_database.json")
+        if not os.path.exists(path):
+            path = os.path.join(root, "app", "emotion_database.json")
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        chunks: List[Dict] = []
+        for core, categories in data.items():
+            for category, words in categories.items():
+                for word, meta in words.items():
+                    if not isinstance(meta, dict):
+                        continue
+                    definition = meta.get("definition", "")
+                    synonyms = ", ".join(meta.get("synonyms", []))
+                    example = meta.get("example", "")
+                    text = (
+                        f"Word: {word} | Core: {core} | Category: {category}\n"
+                        f"Definition: {definition}\n"
+                        f"Synonyms: {synonyms}\n"
+                        f"Example: {example}"
+                    )
+                    chunks.append({
+                        "text": text,
+                        "search_text": f"{word} {core} {category} {definition} {synonyms} {example}".lower(),
+                        "metadata": {
+                            "source": "emotions_vocabulary_xlsx",
+                            "word": word,
+                            "category": f"{core} / {category}",
+                            "level": str(meta.get("intensity", "")),
+                        },
+                        "distance": 0.0,
+                        "collection": COLLECTION_EMOTIONS,
+                    })
+        _emotion_chunks_cache = chunks
+    except Exception as e:
+        print(f"[rag] Warning: could not load emotion chunks cache: {e}")
+    return _emotion_chunks_cache
+
+
+def _lightweight_retrieve(query: str, top_k: int = TOP_K) -> List[Dict]:
+    """Zero-ML keyword match against emotion_database.json (uses <1 MB RAM)."""
+    chunks = _load_emotion_chunks()
+    if not chunks:
+        return []
+
+    stop_words = {
+        "the", "and", "for", "that", "this", "with", "have", "from", "been",
+        "was", "were", "are", "but", "not", "you", "your", "today", "just",
+        "very", "feel", "feeling", "felt", "like", "really", "about", "into",
+        "when", "what", "how", "why", "all", "can", "will", "had", "has",
+    }
+    tokens = {
+        t for t in re.findall(r"[a-z]{3,}", query.lower())
+        if t not in stop_words
+    }
+    if not tokens:
+        return []
+
+    scored: List[Tuple[float, Dict]] = []
+    for chunk in chunks:
+        word_lower = chunk["metadata"]["word"].lower()
+        search_text = chunk["search_text"]
+        score = 0.0
+        for tok in tokens:
+            if tok == word_lower:
+                score += 5.0
+            elif tok in word_lower:
+                score += 2.5
+            elif tok in search_text:
+                score += 1.0
+        if score > 0:
+            scored.append((score, chunk))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [
+        {
+            "text": item[1]["text"],
+            "metadata": item[1]["metadata"],
+            "distance": round(1.0 / (1.0 + item[0]), 4),
+            "collection": item[1]["collection"],
+        }
+        for item in scored[: top_k * 2]
+    ]
+
+
 # ── Retrieval ──────────────────────────────────────────────────────────────
 
 def retrieve(query: str, top_k: int = TOP_K) -> List[Dict]:
     """
-    Query both collections and return merged, de-duplicated results
-    sorted by relevance distance (lower = more similar).
+    Retrieve relevant emotion context.
+    Uses lightweight keyword matching by default (Render 512 MB safe),
+    or ChromaDB + SentenceTransformers when ENABLE_VECTOR_RAG=true.
     """
+    if not ENABLE_VECTOR_RAG:
+        return _lightweight_retrieve(query, top_k=top_k)
+
     results: List[Dict] = []
 
     for col_name in (COLLECTION_EMOTIONS,):
@@ -341,17 +451,18 @@ def answer(query: str) -> Tuple[str, List[Dict]]:
     Full RAG pipeline. Optimized for Render to prevent hangs and auto-heals empty DBs.
     """
     import time
-    from ingest import run_ingestion
     start_time = time.time()
     chunks = []
     
-    # 🏃 1. RETRIEVE (With auto-healing for empty databases)
+    # 🏃 1. RETRIEVE (lightweight keyword lookup by default; ChromaDB only when ENABLE_VECTOR_RAG=true)
     try:
-        print(f"[rag] Starting retrieval for: {query[:50]}...")
+        mode = "vector" if ENABLE_VECTOR_RAG else "lightweight"
+        print(f"[rag] Starting {mode} retrieval for: {query[:50]}...")
         chunks = retrieve(query)
         
-        # 🧪 AUTO-HEALING: If DB is empty, run ingestion once and retry
-        if not chunks:
+        # 🧪 AUTO-HEALING: Only run heavy ChromaDB ingestion when vector RAG is explicitly enabled
+        if ENABLE_VECTOR_RAG and not chunks:
+            from ingest import run_ingestion
             print("[rag] 🏗️ Database seems empty. Triggering auto-ingestion...")
             run_ingestion()
             chunks = retrieve(query) # Retry once
